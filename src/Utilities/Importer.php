@@ -9,185 +9,198 @@
 
 namespace Vizrex\LaratrustIngest\Utilities;
 
-use App\Role;
-use App\Permission;
-use Illuminate\Support\Facades\DB;
-use Vizrex\Laraviz\Traits\LaravizModel;
+use Illuminate\Console\Command;
+use Illuminate\Database\Connection;
+use Illuminate\Support\Arr;
+use RuntimeException;
 
 /**
- * Description of PermissionImporter
+ * Replaces all roles and permissions with the ones defined in a CSV file.
  *
- * @author Zeshan
+ * The CSV is comma separated and its first row is a header:
+ *
+ * permission_name,permission_display_name,permission_description,<role_1>,<role_2>,...,<role_n>
+ *
+ * Each role header is "name", "name;display_name" or "name;display_name;description".
+ * Every following row is a permission, with "y" under each role that should get it.
  */
 class Importer
 {
+    /** Number of columns that precede the role columns. */
+    private const PERMISSION_COLUMNS = 3;
 
-    use LaravizModel;
-
-    const CHUNK_SIZE = 5;
-
-    private $csvFilePath = null;
-    private $data = [];
-
-    private function __construct($csvFilePath)
+    public function __construct(private readonly Command $command)
     {
-        $this->csvFilePath = $csvFilePath;
     }
 
-    public static function getInstance(string $csvFilePath)
+    public function import(string $csvFilePath): void
     {
-        if (!file_exists($csvFilePath))
-        {
-            throw new \Vizrex\Exceptions\FileNotFoundException($csvFilePath . " not found!");
+        // The whole file is parsed and validated before the database is touched.
+        ['roles' => $roles, 'permissions' => $permissions] = $this->loadDataFromCsv($csvFilePath);
+
+        $roleModel = config('laratrust.models.role');
+        $permissionModel = config('laratrust.models.permission');
+        $connection = (new $roleModel)->getConnection();
+
+        // SQLite ignores changes to foreign key checks inside a transaction, so they are disabled around it.
+        $connection->getSchemaBuilder()->withoutForeignKeyConstraints(
+            fn () => $connection->transaction(function () use ($connection, $roleModel, $permissionModel, $roles, $permissions) {
+                $this->deleteExistingData($connection, $roleModel, $permissionModel);
+                $createdPermissions = $this->createPermissions($permissionModel, $permissions);
+                $this->createRoles($roleModel, $roles, $createdPermissions);
+            })
+        );
+    }
+
+    private function deleteExistingData(Connection $connection, string $roleModel, string $permissionModel): void
+    {
+        $this->command->info('Deleting existing roles, permissions and assignments...');
+
+        // Deleting through the models lets Laratrust flush the cache of affected roles and users.
+        foreach ([$permissionModel, $roleModel] as $model) {
+            $model::query()->withoutGlobalScopes()->get()->each->forceDelete();
         }
 
-        return new Importer($csvFilePath);
+        // Removes any assignment rows that did not belong to an existing role or permission.
+        foreach (['permission_user', 'permission_role', 'role_user'] as $table) {
+            $connection->table(config("laratrust.tables.$table"))->delete();
+        }
     }
 
-    /*
-     * This function asumes the csv to be in following format
-     * where each column is separated by comma and csv should
-     * have following headers:
-     * 
-     * permission_name,permission_display_name,permission_description,<role_1>,<role_2>,...,<role_n>
-     * 
-     * Each role should either contain "y" or "n" depending on whether that particular
-     * permission should be associated with that role or not
+    /**
+     * @return array<string, \Illuminate\Database\Eloquent\Model> Created permissions, keyed by name.
      */
-
-    public function import()
+    private function createPermissions(string $permissionModel, array $permissions): array
     {
-        v_info("Import - Started");
-        $data = $this->loadDataFromCSV();
-        $this->clearTables();
-        $roles = $this->createRoles($data['roles']);
-        $rolePermissions = $this->createPermissions($data['permissions']);
-        $this->assignPermissions($rolePermissions);
-        v_info("Import - Completed");
-    }
+        $created = [];
 
-    private function clearTables()
-    {
-        $tablesToTruncate = [
-            "permission_user",
-            "permission_role",
-            "permissions",
-            "role_user",
-            "roles"
-        ];
+        foreach ($permissions as $permission) {
+            $created[$permission['name']] = $permissionModel::create(
+                Arr::only($permission, ['name', 'display_name', 'description'])
+            );
 
-        DB::statement('SET FOREIGN_KEY_CHECKS=0;');
-        foreach ($tablesToTruncate as $table)
-        {
-            v_info("Truncating $table...");
-            DB::table($table)->truncate();
+            $this->command->line("Created permission: {$permission['name']}", verbosity: 'v');
         }
-        DB::statement('SET FOREIGN_KEY_CHECKS=1;');
+
+        return $created;
     }
 
-    private function createPermissions($permissions)
+    private function createRoles(string $roleModel, array $roles, array $permissions): void
     {
-        $rolePermissions = [];
+        foreach ($roles as $role) {
+            $assigned = array_values(Arr::only($permissions, $role['permissions']));
 
-        foreach ($permissions as $permission)
-        {
-            $perm = Permission::create(get_fillables(new Permission(), $permission));
+            $roleModel::create(Arr::only($role, ['name', 'display_name', 'description']))
+                ->syncPermissions($assigned);
 
-            v_debug(PHP_EOL . "Created new permission: "
-                . PHP_EOL . "Name:\t" . $perm->name
-                . PHP_EOL . "Disp:\t" . $perm->display_name
-                . PHP_EOL . "Desc:\t" . $perm->description);
+            $this->command->info("Created role {$role['name']} with " . count($assigned) . ' permission(s).');
+        }
+    }
 
-            foreach ($permission['assignments'] as $roleName)
-            {
-                if (!isset($rolePermissions[$roleName]))
-                {
-                    $rolePermissions[$roleName] = [];
+    private function loadDataFromCsv(string $csvFilePath): array
+    {
+        if (!is_file($csvFilePath) || !is_readable($csvFilePath)) {
+            throw new RuntimeException("File not found or not readable: $csvFilePath");
+        }
+
+        $handle = fopen($csvFilePath, 'r');
+
+        try {
+            $header = $this->readRow($handle);
+
+            if ($header === false || $this->isBlank($header)) {
+                throw new RuntimeException("The CSV file is empty or has no header row: $csvFilePath");
+            }
+
+            if (count($header) < self::PERMISSION_COLUMNS) {
+                throw new RuntimeException('The header row needs at least ' . self::PERMISSION_COLUMNS . ' columns.');
+            }
+
+            $roles = $this->readRoles(array_slice($header, self::PERMISSION_COLUMNS));
+            $permissions = [];
+
+            for ($line = 2; ($row = $this->readRow($handle)) !== false; $line++) {
+                if ($this->isBlank($row)) {
+                    continue;
                 }
 
-                array_push($rolePermissions[$roleName], $perm->id);
+                if (count($row) < count($header)) {
+                    throw new RuntimeException("Row $line has " . count($row) . ' columns, expected ' . count($header) . '.');
+                }
+
+                $name = trim($row[0]);
+
+                if ($name === '') {
+                    throw new RuntimeException("Row $line has no permission name.");
+                }
+
+                if (isset($permissions[$name])) {
+                    throw new RuntimeException("Row $line repeats the permission name \"$name\".");
+                }
+
+                $permissions[$name] = [
+                    'name' => $name,
+                    'display_name' => $row[1],
+                    'description' => $row[2],
+                ];
+
+                foreach ($roles as $index => $role) {
+                    if (strtolower(trim($row[self::PERMISSION_COLUMNS + $index])) === 'y') {
+                        $roles[$index]['permissions'][] = $name;
+                    }
+                }
             }
+        } finally {
+            fclose($handle);
         }
 
-        return $rolePermissions;
+        if ($permissions === []) {
+            throw new RuntimeException("The CSV file has no permission rows: $csvFilePath");
+        }
+
+        return ['roles' => $roles, 'permissions' => $permissions];
     }
 
-    private function assignPermissions($rolePermissions)
+    /**
+     * @param  resource  $handle
+     */
+    private function readRow($handle): array|false
     {
-        foreach ($rolePermissions as $roleName => $permissionIds)
-        {
-            v_info("Assigning " . count($permissionIds) . " Permissions to Role $roleName");
-            Role::where("name", $roleName)->first()->syncPermissions($permissionIds);
-        }
+        return fgetcsv($handle, null, ',', '"', '');
     }
 
-    private function readRoles($strRoles)
+    private function isBlank(array $row): bool
+    {
+        return trim(implode('', $row)) === '';
+    }
+
+    private function readRoles(array $headers): array
     {
         $roles = [];
+        $names = [];
 
-        foreach ($strRoles as $strRole)
-        {
-            $parts = explode(";", $strRole);
+        foreach ($headers as $index => $header) {
+            $parts = explode(';', (string) $header);
+            $name = trim($parts[0]);
+            $column = self::PERMISSION_COLUMNS + $index + 1;
+
+            if ($name === '') {
+                throw new RuntimeException("Column $column of the header row has no role name.");
+            }
+
+            if (isset($names[$name])) {
+                throw new RuntimeException("Column $column of the header row repeats the role name \"$name\".");
+            }
+
+            $names[$name] = true;
             $roles[] = [
-                'name' => $parts[0],
-                'display_name' => isset($parts[1]) ? $parts[1] : null,
-                'description' => isset($parts[2]) ? $parts[2] : null
+                'name' => $name,
+                'display_name' => $parts[1] ?? null,
+                'description' => $parts[2] ?? null,
+                'permissions' => [],
             ];
         }
 
         return $roles;
-    }
-
-    private function createRoles($roles)
-    {
-        foreach ($roles as $role)
-        {
-            v_debug(PHP_EOL . "Creating new role:"
-                . PHP_EOL . "Name:\t" . $role['name']
-                . PHP_EOL . "Disp:\t" . $role['display_name']
-                . PHP_EOL . "Desc:\t" . $role['description']);
-
-            Role::create($role);
-        }
-    }
-    
-    private function loadDataFromCSV()
-    {
-        $hFile = fopen($this->csvFilePath, "r");
-        
-        $headers = fgetcsv($hFile);
-        $strRoles = array_slice($headers, 3);
-        $roles = $this->readRoles($strRoles);
-        
-        $rolesCount = count($roles);
-        
-        while(!feof($hFile))
-        {
-            $row = fgetcsv($hFile);
-            $permissionName = $row[0];
-            $assignments = [];
-            for ($i = 0; $i < $rolesCount; $i++)
-            {
-                $roleName = $roles[$i]['name'];
-                if ($row[$i + 3] == "y")
-                {
-                    $assignments[] = $roleName;
-                }
-            }
-
-            $permissions[$permissionName] = [
-                "name" => $permissionName,
-                "display_name" => $row[1],
-                "description" => $row[2],
-                "assignments" => $assignments
-            ];
-        }
-        
-        fclose($hFile);
-        
-        $data["roles"] = $roles;
-        $data["permissions"] = $permissions;
-        
-        return $data;
     }
 }

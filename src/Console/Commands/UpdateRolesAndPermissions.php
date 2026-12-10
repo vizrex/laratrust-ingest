@@ -9,51 +9,29 @@
 
 namespace Vizrex\LaratrustIngest\Console\Commands;
 
-use Vizrex\Laraviz\Console\Commands\BaseCommand;
+use Illuminate\Console\Command;
+use Throwable;
 use Vizrex\LaratrustIngest\Utilities\Importer;
 
-class UpdateRolesAndPermissions extends BaseCommand
+class UpdateRolesAndPermissions extends Command
 {
-    private $csvFilePath = null;
-    
-    /**
-     * The name and signature of the console command.
-     *
-     * @var string
-     */
     protected $signature = 'roles-and-permissions:update {csvFilePath}';
 
-    /**
-     * The console command description.
-     *
-     * @var string
-     */
     protected $description = 'Update roles and permissions from CSV to database';
 
-    /**
-     * Create a new command instance.
-     *
-     * @return void
-     */
-    public function __construct()
+    public function handle(): int
     {
-        parent::__construct();
-    }
+        try {
+            (new Importer($this))->import($this->argument('csvFilePath'));
+        } catch (Throwable $e) {
+            $this->error('Import failed, no changes were made to the database.');
+            $this->error($e->getMessage());
 
-    /**
-     * Execute the console command.
-     *
-     * @return mixed
-     */
-    public function handle()
-    {
-        $this->csvFilePath = $this->argument("csvFilePath");
-        Importer::getInstance($this->csvFilePath)->import();
-    }
+            return self::FAILURE;
+        }
 
-    protected function setNamespace()
-    {
-        $this->namespace = \Vizrex\LaratrustIngest\LaratrustIngestProvider::getNamespace();
-    }
+        $this->info('Roles and permissions updated.');
 
+        return self::SUCCESS;
+    }
 }

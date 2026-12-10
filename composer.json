@@ -8,12 +8,12 @@
         "email": "laravel@vizrex.com"
     }],
     "require": {
-        "php": ">=7.2.0",
-        "santigarcor/laratrust": "5.*",
-        "illuminate/support": "~5.1|^6.0",
-        "vizrex/laraviz": "~1"
+        "php": "^8.3",
+        "illuminate/console": "^13.0",
+        "illuminate/database": "^13.0",
+        "illuminate/support": "^13.0",
+        "santigarcor/laratrust": "^9.0"
     },
-    "require-dev": {},
     "autoload": {
         "psr-4": {
             "Vizrex\\LaratrustIngest\\": "src/"
@@ -25,6 +25,5 @@
                 "Vizrex\\LaratrustIngest\\LaratrustIngestProvider"
             ]
         }
-    },
-    "minimum-stability": "stable"
+    }
 }
